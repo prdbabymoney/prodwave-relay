@@ -1,69 +1,67 @@
-import socket
-import threading
+import asyncio
 import os
+import websockets
 
-# Hier speichern wir die wartenden Hosts ab (Raum-Code -> Socket)
 rooms = {}
 
-def handle_client(client_socket, addr):
+async def handler(websocket, path):
     try:
         # Ersten Befehl empfangen (z.B. "HOST:BEAT123" oder "JOIN:BEAT123")
-        msg = client_socket.recv(1024).decode('utf-8').strip()
-        if not msg or ":" not in msg:
-            return
+        msg = await websocket.recv()
+        
+        # Für Datei-Bytes überspringen wir das (falls versehentlich was reinkommt)
+        if isinstance(msg, bytes): return
+        
+        msg = msg.strip()
+        if ":" not in msg: return
 
         command, room_code = msg.split(':', 1)
 
         if command == "HOST":
-            rooms[room_code] = client_socket
-            print(f"[+] Raum {room_code} erstellt von {addr}")
+            rooms[room_code] = websocket
+            print(f"[+] Raum {room_code} erstellt")
+            
+            # Warten, bis die Verbindung getrennt wird (oder ein Client joint)
+            try:
+                await websocket.wait_closed()
+            finally:
+                if room_code in rooms:
+                    del rooms[room_code]
             
         elif command == "JOIN":
             if room_code in rooms:
                 host_socket = rooms[room_code]
-                del rooms[room_code] # Raum aus der Warteliste nehmen
-                print(f"[+] {addr} ist Raum {room_code} beigetreten!")
+                del rooms[room_code] # Raum schließen für andere
+                print(f"[+] Jemand ist Raum {room_code} beigetreten!")
 
-                # Signal an beide senden, dass die Verbindung steht
-                host_socket.sendall(b"START_TRANSFER|")
-                client_socket.sendall(b"START_TRANSFER|")
+                # Beiden das Go-Signal geben
+                await host_socket.send("START_TRANSFER|")
+                await websocket.send("START_TRANSFER|")
 
-                # Tunnel starten: Daten in beide Richtungen durchleiten
-                threading.Thread(target=relay, args=(host_socket, client_socket)).start()
-                threading.Thread(target=relay, args=(client_socket, host_socket)).start()
+                # Tunnel-Funktion für beide Richtungen
+                async def relay(source, target):
+                    try:
+                        async for data in source:
+                            await target.send(data)
+                    except:
+                        pass
+
+                # Beide Richtungen gleichzeitig weiterleiten
+                await asyncio.gather(
+                    relay(host_socket, websocket),
+                    relay(websocket, host_socket)
+                )
             else:
-                client_socket.sendall(b"ERROR|")
-                client_socket.close()
+                await websocket.send("ERROR|")
     except Exception as e:
-        print(f"Fehler bei {addr}: {e}")
+        print(f"Fehler: {e}")
 
-def relay(source, destination):
-    # Leitet alle eingehenden Datenpakete direkt an den anderen weiter
-    try:
-        while True:
-            data = source.recv(4096)
-            if not data:
-                break
-            destination.sendall(data)
-    except:
-        pass
-    finally:
-        source.close()
-        destination.close()
-
-def main():
-    # Render.com gibt den Port automatisch vor (Standard 10000)
+async def main():
     port = int(os.environ.get("PORT", 10000))
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(('0.0.0.0', port))
-    server.listen(10)
-    
-    print(f"ProdWave Server läuft auf Port {port}...")
-
-    while True:
-        client, addr = server.accept()
-        threading.Thread(target=handle_client, args=(client, addr)).start()
+    print(f"ProdWave WebSocket Server läuft auf Port {port}...")
+    # Den WebSocket-Server starten
+    async with websockets.serve(handler, "0.0.0.0", port, max_size=None):
+        await asyncio.Future()  # Läuft ewig
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
